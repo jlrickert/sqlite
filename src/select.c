@@ -7529,413 +7529,20 @@ static int sqlite3CopySortOrder(ExprList *p1, ExprList *p2){
 }
 
 /*
-** Generate byte-code for the SELECT statement given in the p argument. 
+** Authorize unreferenced tables and generate code for all sub-queries
+** in the FROM clause.  tag-select-0400
 **
-** The results are returned according to the SelectDest structure.
-** See comments in sqliteInt.h for further information.
-**
-** This routine returns the number of errors.  If any errors are
-** encountered, then an appropriate error message is left in
-** pParse->zErrMsg.
-**
-** This routine does NOT free the Select structure passed in.  The
-** calling function needs to do that.
-**
-** This is a long function.  The following is an outline of the processing
-** steps, with tags referencing various milestones:
-**
-**  *  Resolve names and similar preparation                tag-select-0100
-**  *  Scan of the FROM clause                              tag-select-0200
-**      +  OUTER JOIN strength reduction                      tag-select-0220
-**      +  Sub-query ORDER BY removal                         tag-select-0230
-**      +  Query flattening                                   tag-select-0240
-**  *  Separate subroutine for compound-SELECT              tag-select-0300
-**  *  WHERE-clause constant propagation                    tag-select-0330
-**  *  Count()-of-VIEW optimization                         tag-select-0350
-**  *  Scan of the FROM clause again                        tag-select-0400
-**      +  Authorize unreferenced tables                      tag-select-0410
-**      +  Predicate push-down optimization                   tag-select-0420
-**      +  Omit unused subquery columns optimization          tag-select-0440
-**      +  Generate code to implement subqueries              tag-select-0480
-**         -  Co-routines                                       tag-select-0482
-**         -  Reuse previously computed CTE                     tag-select-0484
-**         -  REuse previously computed VIEW                    tag-select-0486
-**         -  Materialize a VIEW or CTE                         tag-select-0488
-**  *  DISTINCT ORDER BY -> GROUP BY optimization           tag-select-0500
-**  *  Set up for ORDER BY                                  tag-select-0600
-**  *  Create output table                                  tag-select-0630
-**  *  Prepare registers for LIMIT                          tag-select-0650
-**  *  Setup for DISTINCT                                   tag-select-0680
-**  *  Generate code for non-aggregate and non-GROUP BY     tag-select-0700
-**  *  Generate code for aggregate and/or GROUP BY          tag-select-0800
-**      +  GROUP BY queries                                   tag-select-0810
-**      +  non-GROUP BY queries                               tag-select-0820
-**         -  Special case of count() w/o GROUP BY              tag-select-0821
-**         -  General case of non-GROUP BY aggregates           tag-select-0822
-**  *  Sort results, as needed                              tag-select-0900
-**  *  Internal self-checks                                 tag-select-1000
+** Return 0 on success, non-zero on error.
 */
-int sqlite3Select(
-  Parse *pParse,         /* The parser context */
-  Select *p,             /* The SELECT statement being coded. */
-  SelectDest *pDest      /* What to do with the query results */
+static int selectCodeSubqueries(
+  Parse *pParse,           /* The parser context */
+  Select *p                /* The SELECT statement being coded */
 ){
-  int i, j;              /* Loop counters */
-  WhereInfo *pWInfo;     /* Return from sqlite3WhereBegin() */
-  Vdbe *v;               /* The virtual machine under construction */
-  int isAgg;             /* True for select lists like "count(*)" */
-  ExprList *pEList = 0;  /* List of columns to extract. */
-  SrcList *pTabList;     /* List of tables to select from */
-  Expr *pWhere;          /* The WHERE clause.  May be NULL */
-  ExprList *pGroupBy;    /* The GROUP BY clause.  May be NULL */
-  Expr *pHaving;         /* The HAVING clause.  May be NULL */
-  AggInfo *pAggInfo = 0; /* Aggregate information */
-  int rc = 1;            /* Value to return from this function */
-  DistinctCtx sDistinct; /* Info on how to code the DISTINCT keyword */
-  SortCtx sSort;         /* Info on how to code the ORDER BY clause */
-  int iEnd;              /* Address of the end of the query */
-  sqlite3 *db;           /* The database connection */
-  ExprList *pMinMaxOrderBy = 0;  /* Added ORDER BY for min/max queries */
-  u8 minMaxFlag;                 /* Flag for min/max queries */
+  int i;
+  sqlite3 *db = pParse->db;
+  Vdbe *v = sqlite3GetVdbe(pParse);
+  SrcList *pTabList = p->pSrc;
 
-  db = pParse->db;
-  assert( pParse==db->pParse );
-  v = sqlite3GetVdbe(pParse);
-  if( p==0 || pParse->nErr ){
-    return 1;
-  }
-  assert( db->mallocFailed==0 );
-  if( sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0) ) return 1;
-#if TREETRACE_ENABLED
-  TREETRACE(0x1,pParse,p, ("begin processing:\n", pParse->addrExplain));
-  if( sqlite3TreeTrace & 0x10000 ){
-    if( (sqlite3TreeTrace & 0x10001)==0x10000 ){
-      sqlite3TreeViewLine(0, "In sqlite3Select() at %s:%d",
-                           __FILE__, __LINE__);
-    }
-    sqlite3ShowSelect(p);
-  }
-#endif
-
-  /* tag-select-0100 */
-  assert( p->pOrderBy==0 || pDest->eDest!=SRT_DistFifo );
-  assert( p->pOrderBy==0 || pDest->eDest!=SRT_Fifo );
-  assert( p->pOrderBy==0 || pDest->eDest!=SRT_DistQueue );
-  assert( p->pOrderBy==0 || pDest->eDest!=SRT_Queue );
-  if( IgnorableDistinct(pDest) ){
-    assert(pDest->eDest==SRT_Exists     || pDest->eDest==SRT_Discard ||
-           pDest->eDest==SRT_DistQueue  || pDest->eDest==SRT_DistFifo );
-    /* All of these destinations are also able to ignore the ORDER BY clause */
-    if( p->pOrderBy ){
-#if TREETRACE_ENABLED
-      TREETRACE(0x800,pParse,p, ("dropping superfluous ORDER BY:\n"));
-      if( sqlite3TreeTrace & 0x800 ){
-        sqlite3TreeViewExprList(0, p->pOrderBy, 0, "ORDERBY");
-      }
-#endif   
-      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
-                              p->pOrderBy);
-      testcase( pParse->earlyCleanup );
-      p->pOrderBy = 0;
-    }
-    p->selFlags &= ~(u32)SF_Distinct;
-  }
-  sqlite3SelectPrep(pParse, p, 0);
-  if( pParse->nErr ){
-    goto select_end;
-  }
-  assert( db->mallocFailed==0 );
-  assert( p->pEList!=0 );
-#if TREETRACE_ENABLED
-  if( sqlite3TreeTrace & 0x10 ){
-    TREETRACE(0x10,pParse,p, ("after name resolution:\n"));
-    sqlite3TreeViewSelect(0, p, 0);
-  }
-#endif
-
-  /* If the SF_UFSrcCheck flag is set, then this function is being called
-  ** as part of populating the temp table for an UPDATE...FROM statement.
-  ** In this case, it is an error if the target object (pSrc->a[0]) name
-  ** or alias is duplicated within FROM clause (pSrc->a[1..n]). 
-  **
-  ** Postgres disallows this case too. The reason is that some other
-  ** systems handle this case differently, and not all the same way,
-  ** which is just confusing. To avoid this, we follow PG's lead and
-  ** disallow it altogether.  */
-  if( p->selFlags & SF_UFSrcCheck ){
-    SrcItem *p0 = &p->pSrc->a[0];
-    if( sameSrcAlias(p0, p->pSrc) ){
-      sqlite3ErrorMsg(pParse,
-          "target object/alias may not appear in FROM clause: %s",
-          p0->zAlias ? p0->zAlias : p0->pSTab->zName
-      );
-      goto select_end;
-    }
-
-    /* Clear the SF_UFSrcCheck flag. The check has already been performed,
-    ** and leaving this flag set can cause errors if a compound sub-query
-    ** in p->pSrc is flattened into this query and this function called
-    ** again as part of compound SELECT processing.  */
-    p->selFlags &= ~(u32)SF_UFSrcCheck;
-  }
-
-  if( pDest->eDest==SRT_Output ){
-    sqlite3GenerateColumnNames(pParse, p);
-  }
-
-#ifndef SQLITE_OMIT_WINDOWFUNC
-  if( sqlite3WindowRewrite(pParse, p) ){
-    assert( pParse->nErr );
-    goto select_end;
-  }
-#if TREETRACE_ENABLED
-  if( p->pWin && (sqlite3TreeTrace & 0x40)!=0 ){
-    TREETRACE(0x40,pParse,p, ("after window rewrite:\n"));
-    sqlite3TreeViewSelect(0, p, 0);
-  }
-#endif
-#endif /* SQLITE_OMIT_WINDOWFUNC */
-  pTabList = p->pSrc;
-  isAgg = (p->selFlags & SF_Aggregate)!=0;
-  memset(&sSort, 0, sizeof(sSort));
-  sSort.pOrderBy = p->pOrderBy;
-
-  /* Try to do various optimizations (flattening subqueries, and strength
-  ** reduction of join operators) in the FROM clause up into the main query
-  ** tag-select-0200
-  */
-#if !defined(SQLITE_OMIT_SUBQUERY) || !defined(SQLITE_OMIT_VIEW)
-  for(i=0; !p->pPrior && i<pTabList->nSrc; i++){
-    SrcItem *pItem = &pTabList->a[i];
-    Select *pSub = pItem->fg.isSubquery ? pItem->u4.pSubq->pSelect : 0;
-    Table *pTab = pItem->pSTab;
-
-    /* The expander should have already created transient Table objects
-    ** even for FROM clause elements such as subqueries that do not correspond
-    ** to a real table */
-    assert( pTab!=0 );
-
-    /* Try to simplify joins:
-    **
-    **      LEFT JOIN  ->  JOIN
-    **     RIGHT JOIN  ->  JOIN
-    **      FULL JOIN  ->  RIGHT JOIN
-    **
-    ** If terms of the i-th table are used in the WHERE clause in such a
-    ** way that the i-th table cannot be the NULL row of a join, then
-    ** perform the appropriate simplification. This is called
-    ** "OUTER JOIN strength reduction" in the SQLite documentation.
-    ** tag-select-0220
-    */
-    if( (pItem->fg.jointype & (JT_LEFT|JT_LTORJ))!=0
-     && sqlite3ExprImpliesNonNullRow(p->pWhere, pItem->iCursor,
-                                     pItem->fg.jointype & JT_LTORJ)
-     && OptimizationEnabled(db, SQLITE_SimplifyJoin)
-    ){
-      if( pItem->fg.jointype & JT_LEFT ){
-        if( pItem->fg.jointype & JT_RIGHT ){
-          TREETRACE(0x1000,pParse,p,
-                    ("FULL-JOIN simplifies to RIGHT-JOIN on term %d\n",i));
-          pItem->fg.jointype &= ~JT_LEFT;
-        }else{
-          TREETRACE(0x1000,pParse,p,
-                    ("LEFT-JOIN simplifies to JOIN on term %d\n",i));
-          pItem->fg.jointype &= ~(JT_LEFT|JT_OUTER);
-          unsetJoinExpr(p->pWhere, pItem->iCursor, 0);
-        }
-      }
-      if( pItem->fg.jointype & JT_LTORJ ){
-        for(j=i+1; j<pTabList->nSrc; j++){
-          SrcItem *pI2 = &pTabList->a[j];
-          if( pI2->fg.jointype & JT_RIGHT ){
-            if( pI2->fg.jointype & JT_LEFT ){
-              TREETRACE(0x1000,pParse,p,
-                        ("FULL-JOIN simplifies to LEFT-JOIN on term %d\n",j));
-              pI2->fg.jointype &= ~JT_RIGHT;
-            }else{
-              TREETRACE(0x1000,pParse,p,
-                        ("RIGHT-JOIN simplifies to JOIN on term %d\n",j));
-              pI2->fg.jointype &= ~(JT_RIGHT|JT_OUTER);
-              unsetJoinExpr(p->pWhere, pI2->iCursor, 1);
-            }
-          }
-        }
-        for(j=pTabList->nSrc-1; j>=0; j--){
-          pTabList->a[j].fg.jointype &= ~JT_LTORJ;
-          if( pTabList->a[j].fg.jointype & JT_RIGHT ) break;
-        }
-      }
-    }
-
-    /* No further action if this term of the FROM clause is not a subquery */
-    if( pSub==0 ) continue;
-
-    /* Catch mismatch in the declared columns of a view and the number of
-    ** columns in the SELECT on the RHS */
-    if( pTab->nCol!=pSub->pEList->nExpr ){
-      sqlite3ErrorMsg(pParse, "expected %d columns for '%s' but got %d",
-                      pTab->nCol, pTab->zName, pSub->pEList->nExpr);
-      goto select_end;
-    }
-
-    /* Do not attempt the usual optimizations (flattening and ORDER BY
-    ** elimination) on a MATERIALIZED common table expression because
-    ** a MATERIALIZED common table expression is an optimization fence.
-    */
-    if( pItem->fg.isCte && pItem->u2.pCteUse->eM10d==M10d_Yes ){
-      continue;
-    }
-
-    /* Do not try to flatten an aggregate subquery.
-    **
-    ** Flattening an aggregate subquery is only possible if the outer query
-    ** is not a join.  But if the outer query is not a join, then the subquery
-    ** will be implemented as a co-routine and there is no advantage to
-    ** flattening in that case.
-    */
-    if( (pSub->selFlags & SF_Aggregate)!=0 ) continue;
-    assert( pSub->pGroupBy==0 );
-
-    /* tag-select-0230:
-    ** If a FROM-clause subquery has an ORDER BY clause that is not
-    ** really doing anything, then delete it now so that it does not
-    ** interfere with query flattening.  See the discussion at
-    ** https://sqlite.org/forum/forumpost/2d76f2bcf65d256a
-    **
-    ** Beware of these cases where the ORDER BY clause may not be safely
-    ** omitted:
-    **
-    **    (1)   There is also a LIMIT clause
-    **    (2)   The subquery was added to help with window-function
-    **          processing
-    **    (3)   The subquery is in the FROM clause of an UPDATE
-    **    (4)   The outer query uses an aggregate function other than
-    **          the built-in count(), min(), or max().
-    **    (5)   The ORDER BY isn't going to accomplish anything because
-    **          one of:
-    **            (a)  The outer query has a different ORDER BY clause
-    **            (b)  The subquery is part of a join
-    **          See forum post 062d576715d277c8
-    **    (6)   The subquery is not a recursive CTE.  ORDER BY has a different
-    **          meaning for recursive CTEs and this optimization does not
-    **          apply.
-    **
-    ** Also retain the ORDER BY if the OmitOrderBy optimization is disabled.
-    */
-    if( pSub->pOrderBy!=0
-     && (p->pOrderBy!=0 || pTabList->nSrc>1)      /* Condition (5) */
-     && pSub->pLimit==0                           /* Condition (1) */
-     && (pSub->selFlags & (SF_OrderByReqd|SF_Recursive))==0  /* (2) and (6) */
-     && (p->selFlags & SF_OrderByReqd)==0         /* Condition (3) and (4) */
-     && OptimizationEnabled(db, SQLITE_OmitOrderBy)
-    ){
-      TREETRACE(0x800,pParse,p,
-                ("omit superfluous ORDER BY on %r FROM-clause subquery\n",i+1));
-      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
-                              pSub->pOrderBy);
-      pSub->pOrderBy = 0;
-    }
-
-    /* If the outer query contains a "complex" result set (that is,
-    ** if the result set of the outer query uses functions or subqueries)
-    ** and if the subquery contains an ORDER BY clause and if
-    ** it will be implemented as a co-routine, then do not flatten.  This
-    ** restriction allows SQL constructs like this:
-    **
-    **  SELECT expensive_function(x)
-    **    FROM (SELECT x FROM tab ORDER BY y LIMIT 10);
-    **
-    ** The expensive_function() is only computed on the 10 rows that
-    ** are output, rather than every row of the table.
-    **
-    ** The requirement that the outer query have a complex result set
-    ** means that flattening does occur on simpler SQL constraints without
-    ** the expensive_function() like:
-    **
-    **  SELECT x FROM (SELECT x FROM tab ORDER BY y LIMIT 10);
-    */
-    if( pSub->pOrderBy!=0
-     && i==0
-     && (p->selFlags & SF_ComplexResult)!=0
-     && (pTabList->nSrc==1
-         || (pTabList->a[1].fg.jointype&(JT_OUTER|JT_CROSS))!=0)
-    ){
-      continue;
-    }
-
-    /* tag-select-0240 */
-    if( flattenSubquery(pParse, p, i, isAgg) ){
-      if( pParse->nErr ) goto select_end;
-      /* This subquery can be absorbed into its parent. */
-      i = -1;
-    }
-    pTabList = p->pSrc;
-    if( db->mallocFailed ) goto select_end;
-    if( !IgnorableOrderby(pDest) ){
-      sSort.pOrderBy = p->pOrderBy;
-    }
-  }
-#endif
-
-#ifndef SQLITE_OMIT_COMPOUND_SELECT
-  /* Handle compound SELECT statements using the separate multiSelect()
-  ** procedure.  tag-select-0300
-  */
-  if( p->pPrior ){
-    rc = multiSelect(pParse, p, pDest);
-#if TREETRACE_ENABLED
-    TREETRACE(0x400,pParse,p,("end compound-select processing\n"));
-    if( (sqlite3TreeTrace & 0x400)!=0 && ExplainQueryPlanParent(pParse)==0 ){
-      sqlite3TreeViewSelect(0, p, 0);
-    }
-#endif
-    if( p->pNext==0 ) ExplainQueryPlanPop(pParse);
-    return rc;
-  }
-#endif
-
-  /* If there may be an "EXISTS (SELECT ...)" in the WHERE clause, attempt
-  ** to change it into a join.  */
-  if( pParse->bHasExists && OptimizationEnabled(db,SQLITE_ExistsToJoin) ){
-    existsToJoin(pParse, p, p->pWhere);
-    pTabList = p->pSrc;
-  }
-
-  /* Do the WHERE-clause constant propagation optimization if this is
-  ** a join.  No need to spend time on this operation for non-join queries
-  ** as the equivalent optimization will be handled by query planner in
-  ** sqlite3WhereBegin().  tag-select-0330
-  */
-  if( p->pWhere!=0
-   && p->pWhere->op==TK_AND
-   && OptimizationEnabled(db, SQLITE_PropagateConst)
-   && propagateConstants(pParse, p)
-  ){
-#if TREETRACE_ENABLED
-    if( sqlite3TreeTrace & 0x2000 ){
-      TREETRACE(0x2000,pParse,p,("After constant propagation:\n"));
-      sqlite3TreeViewSelect(0, p, 0);
-    }
-#endif
-  }else{
-    TREETRACE(0x2000,pParse,p,("Constant propagation not helpful\n"));
-  }
-
-  /* tag-select-0350 */
-  if( OptimizationEnabled(db, SQLITE_QueryFlattener|SQLITE_CountOfView)
-   && countOfViewOptimization(pParse, p)
-  ){
-    if( db->mallocFailed ) goto select_end;
-    pTabList = p->pSrc;
-  }
-
-  /* Loop over all terms in the FROM clause and do two things for each term:
-  **
-  **   (1) Authorize unreferenced tables
-  **   (2) Generate code for all sub-queries
-  **
-  ** tag-select-0400
-  */
   for(i=0; i<pTabList->nSrc; i++){
     SrcItem *pItem = &pTabList->a[i];
     SrcItem *pPrior;
@@ -8045,7 +7652,7 @@ int sqlite3Select(
       ** set on each invocation.  tag-select-0482
       */
       int addrTop = sqlite3VdbeCurrentAddr(v)+1;
-    
+
       pSubq->regReturn = ++pParse->nMem;
       sqlite3VdbeAddOp3(v, OP_InitCoroutine, pSubq->regReturn, 0, addrTop);
       VdbeComment((v, "%!S", pItem));
@@ -8127,10 +7734,1033 @@ int sqlite3Select(
         pCteUse->nRowEst = pSub->nSelectRow;
       }
     }
-    if( db->mallocFailed ) goto select_end;
+    if( db->mallocFailed ) return 1;
     pParse->nHeight -= sqlite3SelectExprHeight(p);
     pParse->zAuthContext = zSavedAuthContext;
 #endif
+  }
+  return 0;
+}
+
+/*
+** Optimize the FROM clause for sqlite3Select(): simplify joins, remove
+** superfluous ORDER BY on subqueries, and flatten subqueries.
+** tag-select-0200
+**
+** Return 0 on success, non-zero on error.
+*/
+static int selectOptimizeFrom(
+  Parse *pParse,           /* The parser context */
+  Select *p,               /* The SELECT statement being coded */
+  SelectDest *pDest,       /* What to do with the query results */
+  int isAgg,               /* True if aggregate */
+  SortCtx *pSort           /* Info on how to code the ORDER BY clause */
+){
+#if !defined(SQLITE_OMIT_SUBQUERY) || !defined(SQLITE_OMIT_VIEW)
+  int i, j;
+  sqlite3 *db = pParse->db;
+  SrcList *pTabList = p->pSrc;
+
+  for(i=0; !p->pPrior && i<pTabList->nSrc; i++){
+    SrcItem *pItem = &pTabList->a[i];
+    Select *pSub = pItem->fg.isSubquery ? pItem->u4.pSubq->pSelect : 0;
+    Table *pTab = pItem->pSTab;
+
+    /* The expander should have already created transient Table objects
+    ** even for FROM clause elements such as subqueries that do not correspond
+    ** to a real table */
+    assert( pTab!=0 );
+
+    /* Try to simplify joins:
+    **
+    **      LEFT JOIN  ->  JOIN
+    **     RIGHT JOIN  ->  JOIN
+    **      FULL JOIN  ->  RIGHT JOIN
+    **
+    ** If terms of the i-th table are used in the WHERE clause in such a
+    ** way that the i-th table cannot be the NULL row of a join, then
+    ** perform the appropriate simplification. This is called
+    ** "OUTER JOIN strength reduction" in the SQLite documentation.
+    ** tag-select-0220
+    */
+    if( (pItem->fg.jointype & (JT_LEFT|JT_LTORJ))!=0
+     && sqlite3ExprImpliesNonNullRow(p->pWhere, pItem->iCursor,
+                                     pItem->fg.jointype & JT_LTORJ)
+     && OptimizationEnabled(db, SQLITE_SimplifyJoin)
+    ){
+      if( pItem->fg.jointype & JT_LEFT ){
+        if( pItem->fg.jointype & JT_RIGHT ){
+          TREETRACE(0x1000,pParse,p,
+                    ("FULL-JOIN simplifies to RIGHT-JOIN on term %d\n",i));
+          pItem->fg.jointype &= ~JT_LEFT;
+        }else{
+          TREETRACE(0x1000,pParse,p,
+                    ("LEFT-JOIN simplifies to JOIN on term %d\n",i));
+          pItem->fg.jointype &= ~(JT_LEFT|JT_OUTER);
+          unsetJoinExpr(p->pWhere, pItem->iCursor, 0);
+        }
+      }
+      if( pItem->fg.jointype & JT_LTORJ ){
+        for(j=i+1; j<pTabList->nSrc; j++){
+          SrcItem *pI2 = &pTabList->a[j];
+          if( pI2->fg.jointype & JT_RIGHT ){
+            if( pI2->fg.jointype & JT_LEFT ){
+              TREETRACE(0x1000,pParse,p,
+                        ("FULL-JOIN simplifies to LEFT-JOIN on term %d\n",j));
+              pI2->fg.jointype &= ~JT_RIGHT;
+            }else{
+              TREETRACE(0x1000,pParse,p,
+                        ("RIGHT-JOIN simplifies to JOIN on term %d\n",j));
+              pI2->fg.jointype &= ~(JT_RIGHT|JT_OUTER);
+              unsetJoinExpr(p->pWhere, pI2->iCursor, 1);
+            }
+          }
+        }
+        for(j=pTabList->nSrc-1; j>=0; j--){
+          pTabList->a[j].fg.jointype &= ~JT_LTORJ;
+          if( pTabList->a[j].fg.jointype & JT_RIGHT ) break;
+        }
+      }
+    }
+
+    /* No further action if this term of the FROM clause is not a subquery */
+    if( pSub==0 ) continue;
+
+    /* Catch mismatch in the declared columns of a view and the number of
+    ** columns in the SELECT on the RHS */
+    if( pTab->nCol!=pSub->pEList->nExpr ){
+      sqlite3ErrorMsg(pParse, "expected %d columns for '%s' but got %d",
+                      pTab->nCol, pTab->zName, pSub->pEList->nExpr);
+      return 1;
+    }
+
+    /* Do not attempt the usual optimizations (flattening and ORDER BY
+    ** elimination) on a MATERIALIZED common table expression because
+    ** a MATERIALIZED common table expression is an optimization fence.
+    */
+    if( pItem->fg.isCte && pItem->u2.pCteUse->eM10d==M10d_Yes ){
+      continue;
+    }
+
+    /* Do not try to flatten an aggregate subquery.
+    **
+    ** Flattening an aggregate subquery is only possible if the outer query
+    ** is not a join.  But if the outer query is not a join, then the subquery
+    ** will be implemented as a co-routine and there is no advantage to
+    ** flattening in that case.
+    */
+    if( (pSub->selFlags & SF_Aggregate)!=0 ) continue;
+    assert( pSub->pGroupBy==0 );
+
+    /* tag-select-0230:
+    ** If a FROM-clause subquery has an ORDER BY clause that is not
+    ** really doing anything, then delete it now so that it does not
+    ** interfere with query flattening.  See the discussion at
+    ** https://sqlite.org/forum/forumpost/2d76f2bcf65d256a
+    **
+    ** Beware of these cases where the ORDER BY clause may not be safely
+    ** omitted:
+    **
+    **    (1)   There is also a LIMIT clause
+    **    (2)   The subquery was added to help with window-function
+    **          processing
+    **    (3)   The subquery is in the FROM clause of an UPDATE
+    **    (4)   The outer query uses an aggregate function other than
+    **          the built-in count(), min(), or max().
+    **    (5)   The ORDER BY isn't going to accomplish anything because
+    **          one of:
+    **            (a)  The outer query has a different ORDER BY clause
+    **            (b)  The subquery is part of a join
+    **          See forum post 062d576715d277c8
+    **    (6)   The subquery is not a recursive CTE.  ORDER BY has a different
+    **          meaning for recursive CTEs and this optimization does not
+    **          apply.
+    **
+    ** Also retain the ORDER BY if the OmitOrderBy optimization is disabled.
+    */
+    if( pSub->pOrderBy!=0
+     && (p->pOrderBy!=0 || pTabList->nSrc>1)      /* Condition (5) */
+     && pSub->pLimit==0                           /* Condition (1) */
+     && (pSub->selFlags & (SF_OrderByReqd|SF_Recursive))==0  /* (2) and (6) */
+     && (p->selFlags & SF_OrderByReqd)==0         /* Condition (3) and (4) */
+     && OptimizationEnabled(db, SQLITE_OmitOrderBy)
+    ){
+      TREETRACE(0x800,pParse,p,
+                ("omit superfluous ORDER BY on %r FROM-clause subquery\n",i+1));
+      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
+                              pSub->pOrderBy);
+      pSub->pOrderBy = 0;
+    }
+
+    /* If the outer query contains a "complex" result set (that is,
+    ** if the result set of the outer query uses functions or subqueries)
+    ** and if the subquery contains an ORDER BY clause and if
+    ** it will be implemented as a co-routine, then do not flatten.  This
+    ** restriction allows SQL constructs like this:
+    **
+    **  SELECT expensive_function(x)
+    **    FROM (SELECT x FROM tab ORDER BY y LIMIT 10);
+    **
+    ** The expensive_function() is only computed on the 10 rows that
+    ** are output, rather than every row of the table.
+    **
+    ** The requirement that the outer query have a complex result set
+    ** means that flattening does occur on simpler SQL constraints without
+    ** the expensive_function() like:
+    **
+    **  SELECT x FROM (SELECT x FROM tab ORDER BY y LIMIT 10);
+    */
+    if( pSub->pOrderBy!=0
+     && i==0
+     && (p->selFlags & SF_ComplexResult)!=0
+     && (pTabList->nSrc==1
+         || (pTabList->a[1].fg.jointype&(JT_OUTER|JT_CROSS))!=0)
+    ){
+      continue;
+    }
+
+    /* tag-select-0240 */
+    if( flattenSubquery(pParse, p, i, isAgg) ){
+      if( pParse->nErr ) return 1;
+      /* This subquery can be absorbed into its parent. */
+      i = -1;
+    }
+    pTabList = p->pSrc;
+    if( db->mallocFailed ) return 1;
+    if( !IgnorableOrderby(pDest) ){
+      pSort->pOrderBy = p->pOrderBy;
+    }
+  }
+#endif
+  return 0;
+}
+
+/*
+** Handle aggregate query processing (with or without GROUP BY) for
+** sqlite3Select().  This implements tag-select-0800 through tag-select-0822.
+**
+** Return 0 on success, non-zero on error.  On success, *ppAggInfo is set
+** to the allocated AggInfo structure (owned by pParse cleanup).
+*/
+static int selectHandleAggregates(
+  Parse *pParse,           /* The parser context */
+  Select *p,               /* The SELECT statement being coded */
+  SelectDest *pDest,       /* What to do with the query results */
+  SortCtx *pSort,          /* Info on how to code the ORDER BY clause */
+  DistinctCtx *pDistinct,  /* Info on how to code the DISTINCT keyword */
+  AggInfo **ppAggInfo      /* OUT: Aggregate information for debug checks */
+){
+  int i, j;                /* Loop counters */
+  sqlite3 *db = pParse->db;
+  Vdbe *v = sqlite3GetVdbe(pParse);
+  ExprList *pEList = p->pEList;
+  SrcList *pTabList = p->pSrc;
+  Expr *pWhere = p->pWhere;
+  ExprList *pGroupBy = p->pGroupBy;
+  Expr *pHaving = p->pHaving;
+  WhereInfo *pWInfo;               /* Return from sqlite3WhereBegin() */
+  AggInfo *pAggInfo = 0;          /* Aggregate information */
+  ExprList *pMinMaxOrderBy = 0;   /* Added ORDER BY for min/max queries */
+  u8 minMaxFlag;                  /* Flag for min/max queries */
+  NameContext sNC;    /* Name context for processing aggregate information */
+  int iAMem;          /* First Mem address for storing current GROUP BY */
+  int iBMem;          /* First Mem address for previous GROUP BY */
+  int iUseFlag;       /* Mem address holding flag indicating that at least
+                      ** one row of the input to the aggregator has been
+                      ** processed */
+  int iAbortFlag;     /* Mem address which causes query abort if positive */
+  int groupBySort;    /* Rows come from source in GROUP BY order */
+  int addrEnd;        /* End of processing for this SELECT */
+  int sortPTab = 0;   /* Pseudotable used to decode sorting results */
+  int sortOut = 0;    /* Output register from the sorter */
+  int orderByGrp = 0; /* True if the GROUP BY and ORDER BY are the same */
+
+  /* Remove any and all aliases between the result set and the
+  ** GROUP BY clause.
+  */
+  if( pGroupBy ){
+    int k;                        /* Loop counter */
+    struct ExprList_item *pItem;  /* For looping over expression in a list */
+
+    for(k=p->pEList->nExpr, pItem=p->pEList->a; k>0; k--, pItem++){
+      pItem->u.x.iAlias = 0;
+    }
+    for(k=pGroupBy->nExpr, pItem=pGroupBy->a; k>0; k--, pItem++){
+      pItem->u.x.iAlias = 0;
+    }
+    assert( 66==sqlite3LogEst(100) );
+    if( p->nSelectRow>66 ) p->nSelectRow = 66;
+
+    /* If there is both a GROUP BY and an ORDER BY clause and they are
+    ** identical, then it may be possible to disable the ORDER BY clause
+    ** on the grounds that the GROUP BY will cause elements to come out
+    ** in the correct order. It also may not - the GROUP BY might use a
+    ** database index that causes rows to be grouped together as required
+    ** but not actually sorted. Either way, record the fact that the
+    ** ORDER BY and GROUP BY clauses are the same by setting the orderByGrp
+    ** variable.  */
+    if( sqlite3CopySortOrder(pGroupBy, pSort->pOrderBy)
+     && sqlite3ExprListCompare(pGroupBy, pSort->pOrderBy, -1)==0
+    ){
+      orderByGrp = 1;
+    }
+  }else{
+    assert( 0==sqlite3LogEst(1) );
+    p->nSelectRow = 0;
+  }
+
+  /* Create a label to jump to when we want to abort the query */
+  addrEnd = sqlite3VdbeMakeLabel(pParse);
+
+  /* Convert TK_COLUMN nodes into TK_AGG_COLUMN and make entries in
+  ** sAggInfo for all TK_AGG_FUNCTION nodes in expressions of the
+  ** SELECT statement.
+  */
+  pAggInfo = sqlite3DbMallocZero(db, sizeof(*pAggInfo) );
+  if( pAggInfo ){
+    sqlite3ParserAddCleanup(pParse, agginfoFree, pAggInfo);
+    testcase( pParse->earlyCleanup );
+  }
+  if( db->mallocFailed ){
+    goto agg_end;
+  }
+  *ppAggInfo = pAggInfo;
+  pAggInfo->selId = p->selId;
+#ifdef SQLITE_DEBUG
+  pAggInfo->pSelect = p;
+#endif
+  memset(&sNC, 0, sizeof(sNC));
+  sNC.pParse = pParse;
+  sNC.pSrcList = pTabList;
+  sNC.uNC.pAggInfo = pAggInfo;
+  VVA_ONLY( sNC.ncFlags = NC_UAggInfo; )
+  pAggInfo->nSortingColumn = pGroupBy ? pGroupBy->nExpr : 0;
+  pAggInfo->pGroupBy = pGroupBy;
+  sqlite3ExprAnalyzeAggList(&sNC, pEList);
+  sqlite3ExprAnalyzeAggList(&sNC, pSort->pOrderBy);
+  if( pHaving ){
+    if( pGroupBy ){
+      assert( pWhere==p->pWhere );
+      assert( pHaving==p->pHaving );
+      assert( pGroupBy==p->pGroupBy );
+      havingToWhere(pParse, p);
+      pWhere = p->pWhere;
+    }
+    sqlite3ExprAnalyzeAggregates(&sNC, pHaving);
+  }
+  pAggInfo->nAccumulator = pAggInfo->nColumn;
+  if( p->pGroupBy==0 && p->pHaving==0 && pAggInfo->nFunc==1 ){
+    minMaxFlag = minMaxQuery(db, pAggInfo->aFunc[0].pFExpr, &pMinMaxOrderBy);
+  }else{
+    minMaxFlag = WHERE_ORDERBY_NORMAL;
+  }
+  analyzeAggFuncArgs(pAggInfo, &sNC);
+  if( db->mallocFailed ) goto agg_end;
+#if TREETRACE_ENABLED
+  if( sqlite3TreeTrace & 0x20 ){
+    TREETRACE(0x20,pParse,p,("After aggregate analysis %p:\n", pAggInfo));
+    sqlite3TreeViewSelect(0, p, 0);
+    if( minMaxFlag ){
+      sqlite3DebugPrintf("MIN/MAX Optimization (0x%02x) adds:\n", minMaxFlag);
+      sqlite3TreeViewExprList(0, pMinMaxOrderBy, 0, "ORDERBY");
+    }
+    printAggInfo(pAggInfo);
+  }
+#endif
+
+
+  /* Processing for aggregates with GROUP BY is very different and
+  ** much more complex than aggregates without a GROUP BY.  tag-select-0810
+  */
+  if( pGroupBy ){
+    KeyInfo *pKeyInfo;  /* Keying information for the group by clause */
+    int addr1;          /* A-vs-B comparison jump */
+    int addrOutputRow;  /* Start of subroutine that outputs a result row */
+    int regOutputRow;   /* Return address register for output subroutine */
+    int addrSetAbort;   /* Set the abort flag and return */
+    int addrTopOfLoop;  /* Top of the input loop */
+    int addrSortingIdx; /* The OP_OpenEphemeral for the sorting index */
+    int addrReset;      /* Subroutine for resetting the accumulator */
+    int regReset;       /* Return address register for reset subroutine */
+    ExprList *pDistinctSet = 0;
+    u16 distFlag = 0;
+    int eDist = WHERE_DISTINCT_NOOP;
+
+    if( pAggInfo->nFunc==1
+     && pAggInfo->aFunc[0].iDistinct>=0
+     && ALWAYS(pAggInfo->aFunc[0].pFExpr!=0)
+     && ALWAYS(ExprUseXList(pAggInfo->aFunc[0].pFExpr))
+     && pAggInfo->aFunc[0].pFExpr->x.pList!=0
+    ){
+      Expr *pExpr = pAggInfo->aFunc[0].pFExpr->x.pList->a[0].pExpr;
+      pExpr = sqlite3ExprDup(db, pExpr, 0);
+      pDistinctSet = sqlite3ExprListDup(db, pGroupBy, 0);
+      pDistinctSet = sqlite3ExprListAppend(pParse, pDistinctSet, pExpr);
+      distFlag = pDistinctSet ? (WHERE_WANT_DISTINCT|WHERE_AGG_DISTINCT) : 0;
+    }
+
+    /* If there is a GROUP BY clause we might need a sorting index to
+    ** implement it.  Allocate that sorting index now.  If it turns out
+    ** that we do not need it after all, the OP_SorterOpen instruction
+    ** will be converted into a Noop.
+    */
+    pAggInfo->sortingIdx = pParse->nTab++;
+    pKeyInfo = sqlite3KeyInfoFromExprList(pParse, pGroupBy,
+                                          0, pAggInfo->nColumn);
+    addrSortingIdx = sqlite3VdbeAddOp4(v, OP_SorterOpen,
+        pAggInfo->sortingIdx, pAggInfo->nSortingColumn,
+        0, (char*)pKeyInfo, P4_KEYINFO);
+
+    /* Initialize memory locations used by GROUP BY aggregate processing
+    */
+    iUseFlag = ++pParse->nMem;
+    iAbortFlag = ++pParse->nMem;
+    regOutputRow = ++pParse->nMem;
+    addrOutputRow = sqlite3VdbeMakeLabel(pParse);
+    regReset = ++pParse->nMem;
+    addrReset = sqlite3VdbeMakeLabel(pParse);
+    iAMem = pParse->nMem + 1;
+    pParse->nMem += pGroupBy->nExpr;
+    iBMem = pParse->nMem + 1;
+    pParse->nMem += pGroupBy->nExpr;
+    sqlite3VdbeAddOp2(v, OP_Integer, 0, iAbortFlag);
+    VdbeComment((v, "clear abort flag"));
+    sqlite3VdbeAddOp3(v, OP_Null, 0, iAMem, iAMem+pGroupBy->nExpr-1);
+    sqlite3ExprNullRegisterRange(pParse, iAMem, pGroupBy->nExpr);
+
+    /* Begin a loop that will extract all source rows in GROUP BY order.
+    ** This might involve two separate loops with an OP_Sort in between, or
+    ** it might be a single loop that uses an index to extract information
+    ** in the right order to begin with.
+    */
+    sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
+    TREETRACE(0x2,pParse,p,("WhereBegin\n"));
+    pWInfo = sqlite3WhereBegin(pParse, pTabList, pWhere, pGroupBy,
+        pDistinctSet,
+        p, (pDistinct->isTnct==2 ? WHERE_DISTINCTBY : WHERE_GROUPBY)
+        |  (orderByGrp ? WHERE_SORTBYGROUP : 0) | distFlag, 0
+    );
+    if( pWInfo==0 ){
+      sqlite3ExprListDelete(db, pDistinctSet);
+      goto agg_end;
+    }
+    if( pParse->pIdxEpr ){
+      optimizeAggregateUseOfIndexedExpr(pParse, p, pAggInfo, &sNC);
+    }
+    assignAggregateRegisters(pParse, pAggInfo);
+    eDist = sqlite3WhereIsDistinct(pWInfo);
+    TREETRACE(0x2,pParse,p,("WhereBegin returns\n"));
+    if( sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr ){
+      /* The optimizer is able to deliver rows in group by order so
+      ** we do not have to sort.  The OP_OpenEphemeral table will be
+      ** cancelled later because we still need to use the pKeyInfo
+      */
+      groupBySort = 0;
+    }else{
+      /* Rows are coming out in undetermined order.  We have to push
+      ** each row into a sorting index, terminate the first loop,
+      ** then loop over the sorting index in order to get the output
+      ** in sorted order
+      */
+      int regBase;
+      int regRecord;
+      int nCol;
+      int nGroupBy;
+
+#ifdef SQLITE_ENABLE_STMT_SCANSTATUS
+      int addrExp;              /* Address of OP_Explain instruction */
+#endif
+      ExplainQueryPlan2(addrExp, (pParse, 0, "USE TEMP B-TREE FOR %s",
+          (pDistinct->isTnct && (p->selFlags&SF_Distinct)==0) ?
+                  "DISTINCT" : "GROUP BY"
+      ));
+
+      groupBySort = 1;
+      nGroupBy = pGroupBy->nExpr;
+      nCol = nGroupBy;
+      j = nGroupBy;
+      for(i=0; i<pAggInfo->nColumn; i++){
+        if( pAggInfo->aCol[i].iSorterColumn>=j ){
+          nCol++;
+          j++;
+        }
+      }
+      regBase = sqlite3GetTempRange(pParse, nCol);
+      sqlite3ExprCodeExprList(pParse, pGroupBy, regBase, 0, 0);
+      j = nGroupBy;
+      pAggInfo->directMode = 1;
+      for(i=0; i<pAggInfo->nColumn; i++){
+        struct AggInfo_col *pCol = &pAggInfo->aCol[i];
+        if( pCol->iSorterColumn>=j ){
+          sqlite3ExprCode(pParse, pCol->pCExpr, j + regBase);
+          j++;
+        }
+      }
+      pAggInfo->directMode = 0;
+      regRecord = sqlite3GetTempReg(pParse);
+      sqlite3VdbeScanStatusCounters(v, addrExp, 0, sqlite3VdbeCurrentAddr(v));
+      sqlite3VdbeAddOp3(v, OP_MakeRecord, regBase, nCol, regRecord);
+      sqlite3VdbeAddOp2(v, OP_SorterInsert, pAggInfo->sortingIdx, regRecord);
+      sqlite3VdbeScanStatusRange(v, addrExp, sqlite3VdbeCurrentAddr(v)-2, -1);
+      sqlite3ReleaseTempReg(pParse, regRecord);
+      sqlite3ReleaseTempRange(pParse, regBase, nCol);
+      TREETRACE(0x2,pParse,p,("WhereEnd\n"));
+      sqlite3WhereEnd(pWInfo);
+      pAggInfo->sortingIdxPTab = sortPTab = pParse->nTab++;
+      sortOut = sqlite3GetTempReg(pParse);
+      sqlite3VdbeScanStatusCounters(v, addrExp, sqlite3VdbeCurrentAddr(v), 0);
+      sqlite3VdbeAddOp3(v, OP_OpenPseudo, sortPTab, sortOut, nCol);
+      sqlite3VdbeAddOp2(v, OP_SorterSort, pAggInfo->sortingIdx, addrEnd);
+      VdbeComment((v, "GROUP BY sort")); VdbeCoverage(v);
+      pAggInfo->useSortingIdx = 1;
+      sqlite3VdbeScanStatusRange(v, addrExp, -1, sortPTab);
+      sqlite3VdbeScanStatusRange(v, addrExp, -1, pAggInfo->sortingIdx);
+    }
+
+    /* If there are entries in pAgggInfo->aFunc[] that contain subexpressions
+    ** that are indexed (and that were previously identified and tagged
+    ** in optimizeAggregateUseOfIndexedExpr()) then those subexpressions
+    ** must now be converted into a TK_AGG_COLUMN node so that the value
+    ** is correctly pulled from the index rather than being recomputed. */
+    if( pParse->pIdxEpr ){
+      aggregateConvertIndexedExprRefToColumn(pAggInfo);
+#if TREETRACE_ENABLED
+      if( sqlite3TreeTrace & 0x20 ){
+        TREETRACE(0x20, pParse, p,
+           ("AggInfo function expressions converted to reference index\n"));
+        sqlite3TreeViewSelect(0, p, 0);
+        printAggInfo(pAggInfo);
+      }
+#endif
+    }
+
+    /* If the index or temporary table used by the GROUP BY sort
+    ** will naturally deliver rows in the order required by the ORDER BY
+    ** clause, cancel the ephemeral table open coded earlier.
+    **
+    ** This is an optimization - the correct answer should result regardless.
+    ** Use the SQLITE_GroupByOrder flag with SQLITE_TESTCTRL_OPTIMIZER to
+    ** disable this optimization for testing purposes.  */
+    if( orderByGrp && OptimizationEnabled(db, SQLITE_GroupByOrder)
+     && (groupBySort || sqlite3WhereIsSorted(pWInfo))
+    ){
+      pSort->pOrderBy = 0;
+      sqlite3VdbeChangeToNoop(v, pSort->addrSortIndex);
+    }
+
+    /* Evaluate the current GROUP BY terms and store in b0, b1, b2...
+    ** (b0 is memory location iBMem+0, b1 is iBMem+1, and so forth)
+    ** Then compare the current GROUP BY terms against the GROUP BY terms
+    ** from the previous row currently stored in a0, a1, a2...
+    */
+    addrTopOfLoop = sqlite3VdbeCurrentAddr(v);
+    if( groupBySort ){
+      sqlite3VdbeAddOp3(v, OP_SorterData, pAggInfo->sortingIdx,
+                        sortOut, sortPTab);
+    }
+    for(j=0; j<pGroupBy->nExpr; j++){
+      int iOrderByCol = pGroupBy->a[j].u.x.iOrderByCol;
+
+      if( groupBySort ){
+        sqlite3VdbeAddOp3(v, OP_Column, sortPTab, j, iBMem+j);
+      }else{
+        pAggInfo->directMode = 1;
+        sqlite3ExprCode(pParse, pGroupBy->a[j].pExpr, iBMem+j);
+      }
+
+      if( iOrderByCol ){
+        Expr *pX = p->pEList->a[iOrderByCol-1].pExpr;
+        Expr *pBase = sqlite3ExprSkipCollateAndLikely(pX);
+        while( ALWAYS(pBase!=0) && pBase->op==TK_IF_NULL_ROW ){
+          pX = pBase->pLeft;
+          pBase = sqlite3ExprSkipCollateAndLikely(pX);
+        }
+        if( ALWAYS(pBase!=0)
+         && pBase->op!=TK_AGG_COLUMN
+         && pBase->op!=TK_REGISTER
+        ){
+          sqlite3ExprToRegister(pX, iAMem+j);
+        }
+      }
+    }
+    sqlite3VdbeAddOp4(v, OP_Compare, iAMem, iBMem, pGroupBy->nExpr,
+                        (char*)sqlite3KeyInfoRef(pKeyInfo), P4_KEYINFO);
+    addr1 = sqlite3VdbeCurrentAddr(v);
+    sqlite3VdbeAddOp3(v, OP_Jump, addr1+1, 0, addr1+1); VdbeCoverage(v);
+
+    /* Generate code that runs whenever the GROUP BY changes.
+    ** Changes in the GROUP BY are detected by the previous code
+    ** block.  If there were no changes, this block is skipped.
+    **
+    ** This code copies current group by terms in b0,b1,b2,...
+    ** over to a0,a1,a2.  It then calls the output subroutine
+    ** and resets the aggregate accumulator registers in preparation
+    ** for the next GROUP BY batch.
+    */
+    sqlite3VdbeAddOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
+    VdbeComment((v, "output one row of %d", p->selId));
+    sqlite3ExprCodeMove(pParse, iBMem, iAMem, pGroupBy->nExpr);
+    sqlite3VdbeAddOp2(v, OP_IfPos, iAbortFlag, addrEnd); VdbeCoverage(v);
+    VdbeComment((v, "check abort flag"));
+    sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
+    VdbeComment((v, "reset accumulator %d", p->selId));
+
+    /* Update the aggregate accumulators based on the content of
+    ** the current row
+    */
+    sqlite3VdbeJumpHere(v, addr1);
+    updateAccumulator(pParse, iUseFlag, pAggInfo, eDist);
+    sqlite3VdbeAddOp2(v, OP_Integer, 1, iUseFlag);
+    VdbeComment((v, "indicate data in accumulator %d", p->selId));
+
+    /* End of the loop
+    */
+    if( groupBySort ){
+      sqlite3VdbeAddOp2(v, OP_SorterNext, pAggInfo->sortingIdx,addrTopOfLoop);
+      VdbeCoverage(v);
+    }else{
+      TREETRACE(0x2,pParse,p,("WhereEnd\n"));
+      sqlite3WhereEnd(pWInfo);
+      sqlite3VdbeChangeToNoop(v, addrSortingIdx);
+    }
+    sqlite3ExprListDelete(db, pDistinctSet);
+
+    /* Output the final row of result
+    */
+    sqlite3VdbeAddOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
+    VdbeComment((v, "output final row of %d", p->selId));
+
+    /* Jump over the subroutines
+    */
+    sqlite3VdbeGoto(v, addrEnd);
+
+    /* Generate a subroutine that outputs a single row of the result
+    ** set.  This subroutine first looks at the iUseFlag.  If iUseFlag
+    ** is less than or equal to zero, the subroutine is a no-op.  If
+    ** the processing calls for the query to abort, this subroutine
+    ** increments the iAbortFlag memory location before returning in
+    ** order to signal the caller to abort.
+    */
+    addrSetAbort = sqlite3VdbeCurrentAddr(v);
+    sqlite3VdbeAddOp2(v, OP_Integer, 1, iAbortFlag);
+    VdbeComment((v, "set abort flag"));
+    sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
+    sqlite3VdbeResolveLabel(v, addrOutputRow);
+    addrOutputRow = sqlite3VdbeCurrentAddr(v);
+    sqlite3VdbeAddOp2(v, OP_IfPos, iUseFlag, addrOutputRow+2);
+    VdbeCoverage(v);
+    VdbeComment((v, "Groupby result generator entry point %d", p->selId));
+    sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
+    finalizeAggFunctions(pParse, pAggInfo);
+    sqlite3ExprIfFalse(pParse, pHaving, addrOutputRow+1, SQLITE_JUMPIFNULL);
+    selectInnerLoop(pParse, p, -1, pSort,
+                    pDistinct, pDest,
+                    addrOutputRow+1, addrSetAbort);
+    sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
+    VdbeComment((v, "end groupby result generator %d", p->selId));
+
+    /* Generate a subroutine that will reset the group-by accumulator
+    */
+    sqlite3VdbeResolveLabel(v, addrReset);
+    resetAccumulator(pParse, pAggInfo);
+    sqlite3VdbeAddOp2(v, OP_Integer, 0, iUseFlag);
+    VdbeComment((v, "indicate accumulator %d empty", p->selId));
+    sqlite3VdbeAddOp1(v, OP_Return, regReset);
+
+    if( distFlag!=0 && eDist!=WHERE_DISTINCT_NOOP ){
+      struct AggInfo_func *pF = &pAggInfo->aFunc[0];
+      fixDistinctOpenEph(pParse, eDist, pF->iDistinct, pF->iDistAddr);
+    }
+  } /* endif pGroupBy.  Begin aggregate queries without GROUP BY: */
+  else {
+    /* Aggregate functions without GROUP BY. tag-select-0820 */
+    Table *pTab;
+    if( (pTab = isSimpleCount(p, pAggInfo))!=0 ){
+      /* tag-select-0821
+      **
+      ** If isSimpleCount() returns a pointer to a Table structure, then
+      ** the SQL statement is of the form:
+      **
+      **   SELECT count(*) FROM <tbl>
+      **
+      ** where the Table structure returned represents table <tbl>.
+      **
+      ** This statement is so common that it is optimized specially. The
+      ** OP_Count instruction is executed either on the intkey table that
+      ** contains the data for table <tbl> or on one of its indexes. It
+      ** is better to execute the op on an index, as indexes are almost
+      ** always spread across less pages than their corresponding tables.
+      */
+      const int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
+      const int iCsr = pParse->nTab++;     /* Cursor to scan b-tree */
+      Index *pIdx;                         /* Iterator variable */
+      KeyInfo *pKeyInfo = 0;               /* Keyinfo for scanned index */
+      Index *pBest = 0;                    /* Best index found so far */
+      Pgno iRoot = pTab->tnum;             /* Root page of scanned b-tree */
+
+      sqlite3CodeVerifySchema(pParse, iDb);
+      sqlite3TableLock(pParse, iDb, pTab->tnum, 0, pTab->zName);
+
+      /* Search for the index that has the lowest scan cost.
+      **
+      ** (2011-04-15) Do not do a full scan of an unordered index.
+      **
+      ** (2013-10-03) Do not count the entries in a partial index.
+      **
+      ** In practice the KeyInfo structure will not be used. It is only
+      ** passed to keep OP_OpenRead happy.
+      */
+      if( !HasRowid(pTab) ) pBest = sqlite3PrimaryKeyIndex(pTab);
+      if( !p->pSrc->a[0].fg.notIndexed ){
+        for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
+          if( pIdx->bUnordered==0
+           && pIdx->szIdxRow<pTab->szTabRow
+           && pIdx->pPartIdxWhere==0
+           && (!pBest || pIdx->szIdxRow<pBest->szIdxRow)
+          ){
+            pBest = pIdx;
+          }
+        }
+      }
+      if( pBest ){
+        iRoot = pBest->tnum;
+        pKeyInfo = sqlite3KeyInfoOfIndex(pParse, pBest);
+      }
+
+      /* Open a read-only cursor, execute the OP_Count, close the cursor. */
+      sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, (int)iRoot, iDb, 1);
+      if( pKeyInfo ){
+        sqlite3VdbeChangeP4(v, -1, (char *)pKeyInfo, P4_KEYINFO);
+      }
+      assignAggregateRegisters(pParse, pAggInfo);
+      sqlite3VdbeAddOp2(v, OP_Count, iCsr, AggInfoFuncReg(pAggInfo,0));
+      sqlite3VdbeAddOp1(v, OP_Close, iCsr);
+      explainSimpleCount(pParse, pTab, pBest);
+    }else{
+      /* The general case of an aggregate query without GROUP BY
+      ** tag-select-0822 */
+      int regAcc = 0;           /* "populate accumulators" flag */
+      ExprList *pDistinctSet = 0;
+      u16 distFlag = 0;
+      int eDist;
+
+      /* If there are accumulator registers but no min() or max() functions
+      ** without FILTER clauses, allocate register regAcc. Register regAcc
+      ** will contain 0 the first time the inner loop runs, and 1 thereafter.
+      ** The code generated by updateAccumulator() uses this to ensure
+      ** that the accumulator registers are (a) updated only once if
+      ** there are no min() or max functions or (b) always updated for the
+      ** first row visited by the aggregate, so that they are updated at
+      ** least once even if the FILTER clause means the min() or max()
+      ** function visits zero rows.  */
+      if( pAggInfo->nAccumulator ){
+        for(i=0; i<pAggInfo->nFunc; i++){
+          if( ExprHasProperty(pAggInfo->aFunc[i].pFExpr, EP_WinFunc) ){
+            continue;
+          }
+          if( pAggInfo->aFunc[i].pFunc->funcFlags&SQLITE_FUNC_NEEDCOLL ){
+            break;
+          }
+        }
+        if( i==pAggInfo->nFunc ){
+          regAcc = ++pParse->nMem;
+          sqlite3VdbeAddOp2(v, OP_Integer, 0, regAcc);
+        }
+      }else if( pAggInfo->nFunc==1 && pAggInfo->aFunc[0].iDistinct>=0 ){
+        assert( ExprUseXList(pAggInfo->aFunc[0].pFExpr) );
+        pDistinctSet = pAggInfo->aFunc[0].pFExpr->x.pList;
+        distFlag = pDistinctSet ? (WHERE_WANT_DISTINCT|WHERE_AGG_DISTINCT) : 0;
+      }
+      assignAggregateRegisters(pParse, pAggInfo);
+
+      /* This case runs if the aggregate has no GROUP BY clause.  The
+      ** processing is much simpler since there is only a single row
+      ** of output.
+      */
+      assert( p->pGroupBy==0 );
+      resetAccumulator(pParse, pAggInfo);
+
+      /* If this query is a candidate for the min/max optimization, then
+      ** minMaxFlag will have been previously set to either
+      ** WHERE_ORDERBY_MIN or WHERE_ORDERBY_MAX and pMinMaxOrderBy will
+      ** be an appropriate ORDER BY expression for the optimization.
+      */
+      assert( minMaxFlag==WHERE_ORDERBY_NORMAL || pMinMaxOrderBy!=0 );
+      assert( pMinMaxOrderBy==0 || pMinMaxOrderBy->nExpr==1 );
+
+      TREETRACE(0x2,pParse,p,("WhereBegin\n"));
+      pWInfo = sqlite3WhereBegin(pParse, pTabList, pWhere, pMinMaxOrderBy,
+                                 pDistinctSet, p, minMaxFlag|distFlag, 0);
+      if( pWInfo==0 ){
+        goto agg_end;
+      }
+      TREETRACE(0x2,pParse,p,("WhereBegin returns\n"));
+      eDist = sqlite3WhereIsDistinct(pWInfo);
+      updateAccumulator(pParse, regAcc, pAggInfo, eDist);
+      if( eDist!=WHERE_DISTINCT_NOOP ){
+        struct AggInfo_func *pF = pAggInfo->aFunc;
+        if( pF ){
+          fixDistinctOpenEph(pParse, eDist, pF->iDistinct, pF->iDistAddr);
+        }
+      }
+
+      if( regAcc ) sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
+      if( minMaxFlag ){
+        sqlite3WhereMinMaxOptEarlyOut(v, pWInfo);
+      }
+      TREETRACE(0x2,pParse,p,("WhereEnd\n"));
+      sqlite3WhereEnd(pWInfo);
+      finalizeAggFunctions(pParse, pAggInfo);
+    }
+
+    pSort->pOrderBy = 0;
+    sqlite3ExprIfFalse(pParse, pHaving, addrEnd, SQLITE_JUMPIFNULL);
+    selectInnerLoop(pParse, p, -1, 0, 0,
+                    pDest, addrEnd, addrEnd);
+  }
+  sqlite3VdbeResolveLabel(v, addrEnd);
+
+agg_end:
+  sqlite3ExprListDelete(db, pMinMaxOrderBy);
+  return (pParse->nErr>0 || db->mallocFailed);
+}
+
+/*
+** Generate byte-code for the SELECT statement given in the p argument.
+**
+** The results are returned according to the SelectDest structure.
+** See comments in sqliteInt.h for further information.
+**
+** This routine returns the number of errors.  If any errors are
+** encountered, then an appropriate error message is left in
+** pParse->zErrMsg.
+**
+** This routine does NOT free the Select structure passed in.  The
+** calling function needs to do that.
+**
+** This is a long function.  The following is an outline of the processing
+** steps, with tags referencing various milestones:
+**
+**  *  Resolve names and similar preparation                tag-select-0100
+**  *  Scan of the FROM clause                              tag-select-0200
+**      +  OUTER JOIN strength reduction                      tag-select-0220
+**      +  Sub-query ORDER BY removal                         tag-select-0230
+**      +  Query flattening                                   tag-select-0240
+**  *  Separate subroutine for compound-SELECT              tag-select-0300
+**  *  WHERE-clause constant propagation                    tag-select-0330
+**  *  Count()-of-VIEW optimization                         tag-select-0350
+**  *  Scan of the FROM clause again                        tag-select-0400
+**      +  Authorize unreferenced tables                      tag-select-0410
+**      +  Predicate push-down optimization                   tag-select-0420
+**      +  Omit unused subquery columns optimization          tag-select-0440
+**      +  Generate code to implement subqueries              tag-select-0480
+**         -  Co-routines                                       tag-select-0482
+**         -  Reuse previously computed CTE                     tag-select-0484
+**         -  REuse previously computed VIEW                    tag-select-0486
+**         -  Materialize a VIEW or CTE                         tag-select-0488
+**  *  DISTINCT ORDER BY -> GROUP BY optimization           tag-select-0500
+**  *  Set up for ORDER BY                                  tag-select-0600
+**  *  Create output table                                  tag-select-0630
+**  *  Prepare registers for LIMIT                          tag-select-0650
+**  *  Setup for DISTINCT                                   tag-select-0680
+**  *  Generate code for non-aggregate and non-GROUP BY     tag-select-0700
+**  *  Generate code for aggregate and/or GROUP BY          tag-select-0800
+**      +  GROUP BY queries                                   tag-select-0810
+**      +  non-GROUP BY queries                               tag-select-0820
+**         -  Special case of count() w/o GROUP BY              tag-select-0821
+**         -  General case of non-GROUP BY aggregates           tag-select-0822
+**  *  Sort results, as needed                              tag-select-0900
+**  *  Internal self-checks                                 tag-select-1000
+*/
+int sqlite3Select(
+  Parse *pParse,         /* The parser context */
+  Select *p,             /* The SELECT statement being coded. */
+  SelectDest *pDest      /* What to do with the query results */
+){
+  int i, j;              /* Loop counters */
+  WhereInfo *pWInfo;     /* Return from sqlite3WhereBegin() */
+  Vdbe *v;               /* The virtual machine under construction */
+  int isAgg;             /* True for select lists like "count(*)" */
+  ExprList *pEList = 0;  /* List of columns to extract. */
+  SrcList *pTabList;     /* List of tables to select from */
+  Expr *pWhere;          /* The WHERE clause.  May be NULL */
+  ExprList *pGroupBy;    /* The GROUP BY clause.  May be NULL */
+  Expr *pHaving;         /* The HAVING clause.  May be NULL */
+  AggInfo *pAggInfo = 0; /* Aggregate information */
+  int rc = 1;            /* Value to return from this function */
+  DistinctCtx sDistinct; /* Info on how to code the DISTINCT keyword */
+  SortCtx sSort;         /* Info on how to code the ORDER BY clause */
+  int iEnd;              /* Address of the end of the query */
+  sqlite3 *db;           /* The database connection */
+
+  db = pParse->db;
+  assert( pParse==db->pParse );
+  v = sqlite3GetVdbe(pParse);
+  if( p==0 || pParse->nErr ){
+    return 1;
+  }
+  assert( db->mallocFailed==0 );
+  if( sqlite3AuthCheck(pParse, SQLITE_SELECT, 0, 0, 0) ) return 1;
+#if TREETRACE_ENABLED
+  TREETRACE(0x1,pParse,p, ("begin processing:\n", pParse->addrExplain));
+  if( sqlite3TreeTrace & 0x10000 ){
+    if( (sqlite3TreeTrace & 0x10001)==0x10000 ){
+      sqlite3TreeViewLine(0, "In sqlite3Select() at %s:%d",
+                           __FILE__, __LINE__);
+    }
+    sqlite3ShowSelect(p);
+  }
+#endif
+
+  /* tag-select-0100 */
+  assert( p->pOrderBy==0 || pDest->eDest!=SRT_DistFifo );
+  assert( p->pOrderBy==0 || pDest->eDest!=SRT_Fifo );
+  assert( p->pOrderBy==0 || pDest->eDest!=SRT_DistQueue );
+  assert( p->pOrderBy==0 || pDest->eDest!=SRT_Queue );
+  if( IgnorableDistinct(pDest) ){
+    assert(pDest->eDest==SRT_Exists     || pDest->eDest==SRT_Discard ||
+           pDest->eDest==SRT_DistQueue  || pDest->eDest==SRT_DistFifo );
+    /* All of these destinations are also able to ignore the ORDER BY clause */
+    if( p->pOrderBy ){
+#if TREETRACE_ENABLED
+      TREETRACE(0x800,pParse,p, ("dropping superfluous ORDER BY:\n"));
+      if( sqlite3TreeTrace & 0x800 ){
+        sqlite3TreeViewExprList(0, p->pOrderBy, 0, "ORDERBY");
+      }
+#endif   
+      sqlite3ParserAddCleanup(pParse, sqlite3ExprListDeleteGeneric,
+                              p->pOrderBy);
+      testcase( pParse->earlyCleanup );
+      p->pOrderBy = 0;
+    }
+    p->selFlags &= ~(u32)SF_Distinct;
+  }
+  sqlite3SelectPrep(pParse, p, 0);
+  if( pParse->nErr ){
+    goto select_end;
+  }
+  assert( db->mallocFailed==0 );
+  assert( p->pEList!=0 );
+#if TREETRACE_ENABLED
+  if( sqlite3TreeTrace & 0x10 ){
+    TREETRACE(0x10,pParse,p, ("after name resolution:\n"));
+    sqlite3TreeViewSelect(0, p, 0);
+  }
+#endif
+
+  /* If the SF_UFSrcCheck flag is set, then this function is being called
+  ** as part of populating the temp table for an UPDATE...FROM statement.
+  ** In this case, it is an error if the target object (pSrc->a[0]) name
+  ** or alias is duplicated within FROM clause (pSrc->a[1..n]). 
+  **
+  ** Postgres disallows this case too. The reason is that some other
+  ** systems handle this case differently, and not all the same way,
+  ** which is just confusing. To avoid this, we follow PG's lead and
+  ** disallow it altogether.  */
+  if( p->selFlags & SF_UFSrcCheck ){
+    SrcItem *p0 = &p->pSrc->a[0];
+    if( sameSrcAlias(p0, p->pSrc) ){
+      sqlite3ErrorMsg(pParse,
+          "target object/alias may not appear in FROM clause: %s",
+          p0->zAlias ? p0->zAlias : p0->pSTab->zName
+      );
+      goto select_end;
+    }
+
+    /* Clear the SF_UFSrcCheck flag. The check has already been performed,
+    ** and leaving this flag set can cause errors if a compound sub-query
+    ** in p->pSrc is flattened into this query and this function called
+    ** again as part of compound SELECT processing.  */
+    p->selFlags &= ~(u32)SF_UFSrcCheck;
+  }
+
+  if( pDest->eDest==SRT_Output ){
+    sqlite3GenerateColumnNames(pParse, p);
+  }
+
+#ifndef SQLITE_OMIT_WINDOWFUNC
+  if( sqlite3WindowRewrite(pParse, p) ){
+    assert( pParse->nErr );
+    goto select_end;
+  }
+#if TREETRACE_ENABLED
+  if( p->pWin && (sqlite3TreeTrace & 0x40)!=0 ){
+    TREETRACE(0x40,pParse,p, ("after window rewrite:\n"));
+    sqlite3TreeViewSelect(0, p, 0);
+  }
+#endif
+#endif /* SQLITE_OMIT_WINDOWFUNC */
+  pTabList = p->pSrc;
+  isAgg = (p->selFlags & SF_Aggregate)!=0;
+  memset(&sSort, 0, sizeof(sSort));
+  sSort.pOrderBy = p->pOrderBy;
+
+  /* Try to do various optimizations (flattening subqueries, and strength
+  ** reduction of join operators) in the FROM clause up into the main query
+  ** tag-select-0200
+  */
+  if( selectOptimizeFrom(pParse, p, pDest, isAgg, &sSort) ){
+    goto select_end;
+  }
+  pTabList = p->pSrc;
+
+#ifndef SQLITE_OMIT_COMPOUND_SELECT
+  /* Handle compound SELECT statements using the separate multiSelect()
+  ** procedure.  tag-select-0300
+  */
+  if( p->pPrior ){
+    rc = multiSelect(pParse, p, pDest);
+#if TREETRACE_ENABLED
+    TREETRACE(0x400,pParse,p,("end compound-select processing\n"));
+    if( (sqlite3TreeTrace & 0x400)!=0 && ExplainQueryPlanParent(pParse)==0 ){
+      sqlite3TreeViewSelect(0, p, 0);
+    }
+#endif
+    if( p->pNext==0 ) ExplainQueryPlanPop(pParse);
+    return rc;
+  }
+#endif
+
+  /* If there may be an "EXISTS (SELECT ...)" in the WHERE clause, attempt
+  ** to change it into a join.  */
+  if( pParse->bHasExists && OptimizationEnabled(db,SQLITE_ExistsToJoin) ){
+    existsToJoin(pParse, p, p->pWhere);
+    pTabList = p->pSrc;
+  }
+
+  /* Do the WHERE-clause constant propagation optimization if this is
+  ** a join.  No need to spend time on this operation for non-join queries
+  ** as the equivalent optimization will be handled by query planner in
+  ** sqlite3WhereBegin().  tag-select-0330
+  */
+  if( p->pWhere!=0
+   && p->pWhere->op==TK_AND
+   && OptimizationEnabled(db, SQLITE_PropagateConst)
+   && propagateConstants(pParse, p)
+  ){
+#if TREETRACE_ENABLED
+    if( sqlite3TreeTrace & 0x2000 ){
+      TREETRACE(0x2000,pParse,p,("After constant propagation:\n"));
+      sqlite3TreeViewSelect(0, p, 0);
+    }
+#endif
+  }else{
+    TREETRACE(0x2000,pParse,p,("Constant propagation not helpful\n"));
+  }
+
+  /* tag-select-0350 */
+  if( OptimizationEnabled(db, SQLITE_QueryFlattener|SQLITE_CountOfView)
+   && countOfViewOptimization(pParse, p)
+  ){
+    if( db->mallocFailed ) goto select_end;
+    pTabList = p->pSrc;
+  }
+
+  /* Authorize unreferenced tables and generate code for all sub-queries
+  ** in the FROM clause.  tag-select-0400
+  */
+  if( selectCodeSubqueries(pParse, p) ){
+    goto select_end;
   }
 
   /* Various elements of the SELECT copied into local variables for
@@ -8344,562 +8974,10 @@ int sqlite3Select(
   }else{
     /* This case is for when there exist aggregate functions or a GROUP BY
     ** clause or both.  tag-select-0800 */
-    NameContext sNC;    /* Name context for processing aggregate information */
-    int iAMem;          /* First Mem address for storing current GROUP BY */
-    int iBMem;          /* First Mem address for previous GROUP BY */
-    int iUseFlag;       /* Mem address holding flag indicating that at least
-                        ** one row of the input to the aggregator has been
-                        ** processed */
-    int iAbortFlag;     /* Mem address which causes query abort if positive */
-    int groupBySort;    /* Rows come from source in GROUP BY order */
-    int addrEnd;        /* End of processing for this SELECT */
-    int sortPTab = 0;   /* Pseudotable used to decode sorting results */
-    int sortOut = 0;    /* Output register from the sorter */
-    int orderByGrp = 0; /* True if the GROUP BY and ORDER BY are the same */
-
-    /* Remove any and all aliases between the result set and the
-    ** GROUP BY clause.
-    */
-    if( pGroupBy ){
-      int k;                        /* Loop counter */
-      struct ExprList_item *pItem;  /* For looping over expression in a list */
-
-      for(k=p->pEList->nExpr, pItem=p->pEList->a; k>0; k--, pItem++){
-        pItem->u.x.iAlias = 0;
-      }
-      for(k=pGroupBy->nExpr, pItem=pGroupBy->a; k>0; k--, pItem++){
-        pItem->u.x.iAlias = 0;
-      }
-      assert( 66==sqlite3LogEst(100) );
-      if( p->nSelectRow>66 ) p->nSelectRow = 66;
-
-      /* If there is both a GROUP BY and an ORDER BY clause and they are
-      ** identical, then it may be possible to disable the ORDER BY clause
-      ** on the grounds that the GROUP BY will cause elements to come out
-      ** in the correct order. It also may not - the GROUP BY might use a
-      ** database index that causes rows to be grouped together as required
-      ** but not actually sorted. Either way, record the fact that the
-      ** ORDER BY and GROUP BY clauses are the same by setting the orderByGrp
-      ** variable.  */
-      if( sqlite3CopySortOrder(pGroupBy, sSort.pOrderBy)
-       && sqlite3ExprListCompare(pGroupBy, sSort.pOrderBy, -1)==0
-      ){
-        orderByGrp = 1;
-      }
-    }else{
-      assert( 0==sqlite3LogEst(1) );
-      p->nSelectRow = 0;
-    }
-
-    /* Create a label to jump to when we want to abort the query */
-    addrEnd = sqlite3VdbeMakeLabel(pParse);
-
-    /* Convert TK_COLUMN nodes into TK_AGG_COLUMN and make entries in
-    ** sAggInfo for all TK_AGG_FUNCTION nodes in expressions of the
-    ** SELECT statement.
-    */
-    pAggInfo = sqlite3DbMallocZero(db, sizeof(*pAggInfo) );
-    if( pAggInfo ){
-      sqlite3ParserAddCleanup(pParse, agginfoFree, pAggInfo);
-      testcase( pParse->earlyCleanup );
-    }
-    if( db->mallocFailed ){
+    if( selectHandleAggregates(pParse, p, pDest, &sSort, &sDistinct,
+                               &pAggInfo) ){
       goto select_end;
     }
-    pAggInfo->selId = p->selId;
-#ifdef SQLITE_DEBUG
-    pAggInfo->pSelect = p;
-#endif
-    memset(&sNC, 0, sizeof(sNC));
-    sNC.pParse = pParse;
-    sNC.pSrcList = pTabList;
-    sNC.uNC.pAggInfo = pAggInfo;
-    VVA_ONLY( sNC.ncFlags = NC_UAggInfo; )
-    pAggInfo->nSortingColumn = pGroupBy ? pGroupBy->nExpr : 0;
-    pAggInfo->pGroupBy = pGroupBy;
-    sqlite3ExprAnalyzeAggList(&sNC, pEList);
-    sqlite3ExprAnalyzeAggList(&sNC, sSort.pOrderBy);
-    if( pHaving ){
-      if( pGroupBy ){
-        assert( pWhere==p->pWhere );
-        assert( pHaving==p->pHaving );
-        assert( pGroupBy==p->pGroupBy );
-        havingToWhere(pParse, p);
-        pWhere = p->pWhere;
-      }
-      sqlite3ExprAnalyzeAggregates(&sNC, pHaving);
-    }
-    pAggInfo->nAccumulator = pAggInfo->nColumn;
-    if( p->pGroupBy==0 && p->pHaving==0 && pAggInfo->nFunc==1 ){
-      minMaxFlag = minMaxQuery(db, pAggInfo->aFunc[0].pFExpr, &pMinMaxOrderBy);
-    }else{
-      minMaxFlag = WHERE_ORDERBY_NORMAL;
-    }
-    analyzeAggFuncArgs(pAggInfo, &sNC);
-    if( db->mallocFailed ) goto select_end;
-#if TREETRACE_ENABLED
-    if( sqlite3TreeTrace & 0x20 ){
-      TREETRACE(0x20,pParse,p,("After aggregate analysis %p:\n", pAggInfo));
-      sqlite3TreeViewSelect(0, p, 0);
-      if( minMaxFlag ){
-        sqlite3DebugPrintf("MIN/MAX Optimization (0x%02x) adds:\n", minMaxFlag);
-        sqlite3TreeViewExprList(0, pMinMaxOrderBy, 0, "ORDERBY");
-      }
-      printAggInfo(pAggInfo);
-    }
-#endif
-
-
-    /* Processing for aggregates with GROUP BY is very different and
-    ** much more complex than aggregates without a GROUP BY.  tag-select-0810
-    */
-    if( pGroupBy ){
-      KeyInfo *pKeyInfo;  /* Keying information for the group by clause */
-      int addr1;          /* A-vs-B comparison jump */
-      int addrOutputRow;  /* Start of subroutine that outputs a result row */
-      int regOutputRow;   /* Return address register for output subroutine */
-      int addrSetAbort;   /* Set the abort flag and return */
-      int addrTopOfLoop;  /* Top of the input loop */
-      int addrSortingIdx; /* The OP_OpenEphemeral for the sorting index */
-      int addrReset;      /* Subroutine for resetting the accumulator */
-      int regReset;       /* Return address register for reset subroutine */
-      ExprList *pDistinct = 0;
-      u16 distFlag = 0;
-      int eDist = WHERE_DISTINCT_NOOP;
-
-      if( pAggInfo->nFunc==1
-       && pAggInfo->aFunc[0].iDistinct>=0
-       && ALWAYS(pAggInfo->aFunc[0].pFExpr!=0)
-       && ALWAYS(ExprUseXList(pAggInfo->aFunc[0].pFExpr))
-       && pAggInfo->aFunc[0].pFExpr->x.pList!=0
-      ){
-        Expr *pExpr = pAggInfo->aFunc[0].pFExpr->x.pList->a[0].pExpr;
-        pExpr = sqlite3ExprDup(db, pExpr, 0);
-        pDistinct = sqlite3ExprListDup(db, pGroupBy, 0);
-        pDistinct = sqlite3ExprListAppend(pParse, pDistinct, pExpr);
-        distFlag = pDistinct ? (WHERE_WANT_DISTINCT|WHERE_AGG_DISTINCT) : 0;
-      }
-
-      /* If there is a GROUP BY clause we might need a sorting index to
-      ** implement it.  Allocate that sorting index now.  If it turns out
-      ** that we do not need it after all, the OP_SorterOpen instruction
-      ** will be converted into a Noop. 
-      */
-      pAggInfo->sortingIdx = pParse->nTab++;
-      pKeyInfo = sqlite3KeyInfoFromExprList(pParse, pGroupBy,
-                                            0, pAggInfo->nColumn);
-      addrSortingIdx = sqlite3VdbeAddOp4(v, OP_SorterOpen,
-          pAggInfo->sortingIdx, pAggInfo->nSortingColumn,
-          0, (char*)pKeyInfo, P4_KEYINFO);
-
-      /* Initialize memory locations used by GROUP BY aggregate processing
-      */
-      iUseFlag = ++pParse->nMem;
-      iAbortFlag = ++pParse->nMem;
-      regOutputRow = ++pParse->nMem;
-      addrOutputRow = sqlite3VdbeMakeLabel(pParse);
-      regReset = ++pParse->nMem;
-      addrReset = sqlite3VdbeMakeLabel(pParse);
-      iAMem = pParse->nMem + 1;
-      pParse->nMem += pGroupBy->nExpr;
-      iBMem = pParse->nMem + 1;
-      pParse->nMem += pGroupBy->nExpr;
-      sqlite3VdbeAddOp2(v, OP_Integer, 0, iAbortFlag);
-      VdbeComment((v, "clear abort flag"));
-      sqlite3VdbeAddOp3(v, OP_Null, 0, iAMem, iAMem+pGroupBy->nExpr-1);
-      sqlite3ExprNullRegisterRange(pParse, iAMem, pGroupBy->nExpr);
-
-      /* Begin a loop that will extract all source rows in GROUP BY order.
-      ** This might involve two separate loops with an OP_Sort in between, or
-      ** it might be a single loop that uses an index to extract information
-      ** in the right order to begin with.
-      */
-      sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
-      TREETRACE(0x2,pParse,p,("WhereBegin\n"));
-      pWInfo = sqlite3WhereBegin(pParse, pTabList, pWhere, pGroupBy, pDistinct,
-          p, (sDistinct.isTnct==2 ? WHERE_DISTINCTBY : WHERE_GROUPBY)
-          |  (orderByGrp ? WHERE_SORTBYGROUP : 0) | distFlag, 0
-      );
-      if( pWInfo==0 ){
-        sqlite3ExprListDelete(db, pDistinct);
-        goto select_end;
-      }
-      if( pParse->pIdxEpr ){
-        optimizeAggregateUseOfIndexedExpr(pParse, p, pAggInfo, &sNC);
-      }
-      assignAggregateRegisters(pParse, pAggInfo);
-      eDist = sqlite3WhereIsDistinct(pWInfo);
-      TREETRACE(0x2,pParse,p,("WhereBegin returns\n"));
-      if( sqlite3WhereIsOrdered(pWInfo)==pGroupBy->nExpr ){
-        /* The optimizer is able to deliver rows in group by order so
-        ** we do not have to sort.  The OP_OpenEphemeral table will be
-        ** cancelled later because we still need to use the pKeyInfo
-        */
-        groupBySort = 0;
-      }else{
-        /* Rows are coming out in undetermined order.  We have to push
-        ** each row into a sorting index, terminate the first loop,
-        ** then loop over the sorting index in order to get the output
-        ** in sorted order
-        */
-        int regBase;
-        int regRecord;
-        int nCol;
-        int nGroupBy;
-
-#ifdef SQLITE_ENABLE_STMT_SCANSTATUS
-        int addrExp;              /* Address of OP_Explain instruction */
-#endif
-        ExplainQueryPlan2(addrExp, (pParse, 0, "USE TEMP B-TREE FOR %s",
-            (sDistinct.isTnct && (p->selFlags&SF_Distinct)==0) ?
-                    "DISTINCT" : "GROUP BY"
-        ));
-
-        groupBySort = 1;
-        nGroupBy = pGroupBy->nExpr;
-        nCol = nGroupBy;
-        j = nGroupBy;
-        for(i=0; i<pAggInfo->nColumn; i++){
-          if( pAggInfo->aCol[i].iSorterColumn>=j ){
-            nCol++;
-            j++;
-          }
-        }
-        regBase = sqlite3GetTempRange(pParse, nCol);
-        sqlite3ExprCodeExprList(pParse, pGroupBy, regBase, 0, 0);
-        j = nGroupBy;
-        pAggInfo->directMode = 1;
-        for(i=0; i<pAggInfo->nColumn; i++){
-          struct AggInfo_col *pCol = &pAggInfo->aCol[i];
-          if( pCol->iSorterColumn>=j ){
-            sqlite3ExprCode(pParse, pCol->pCExpr, j + regBase);
-            j++;
-          }
-        }
-        pAggInfo->directMode = 0;
-        regRecord = sqlite3GetTempReg(pParse);
-        sqlite3VdbeScanStatusCounters(v, addrExp, 0, sqlite3VdbeCurrentAddr(v));
-        sqlite3VdbeAddOp3(v, OP_MakeRecord, regBase, nCol, regRecord);
-        sqlite3VdbeAddOp2(v, OP_SorterInsert, pAggInfo->sortingIdx, regRecord);
-        sqlite3VdbeScanStatusRange(v, addrExp, sqlite3VdbeCurrentAddr(v)-2, -1);
-        sqlite3ReleaseTempReg(pParse, regRecord);
-        sqlite3ReleaseTempRange(pParse, regBase, nCol);
-        TREETRACE(0x2,pParse,p,("WhereEnd\n"));
-        sqlite3WhereEnd(pWInfo);
-        pAggInfo->sortingIdxPTab = sortPTab = pParse->nTab++;
-        sortOut = sqlite3GetTempReg(pParse);
-        sqlite3VdbeScanStatusCounters(v, addrExp, sqlite3VdbeCurrentAddr(v), 0);
-        sqlite3VdbeAddOp3(v, OP_OpenPseudo, sortPTab, sortOut, nCol);
-        sqlite3VdbeAddOp2(v, OP_SorterSort, pAggInfo->sortingIdx, addrEnd);
-        VdbeComment((v, "GROUP BY sort")); VdbeCoverage(v);
-        pAggInfo->useSortingIdx = 1;
-        sqlite3VdbeScanStatusRange(v, addrExp, -1, sortPTab);
-        sqlite3VdbeScanStatusRange(v, addrExp, -1, pAggInfo->sortingIdx);
-      }
-
-      /* If there are entries in pAgggInfo->aFunc[] that contain subexpressions
-      ** that are indexed (and that were previously identified and tagged
-      ** in optimizeAggregateUseOfIndexedExpr()) then those subexpressions
-      ** must now be converted into a TK_AGG_COLUMN node so that the value
-      ** is correctly pulled from the index rather than being recomputed. */
-      if( pParse->pIdxEpr ){
-        aggregateConvertIndexedExprRefToColumn(pAggInfo);
-#if TREETRACE_ENABLED
-        if( sqlite3TreeTrace & 0x20 ){
-          TREETRACE(0x20, pParse, p,
-             ("AggInfo function expressions converted to reference index\n"));
-          sqlite3TreeViewSelect(0, p, 0);
-          printAggInfo(pAggInfo);
-        }
-#endif
-      }
-
-      /* If the index or temporary table used by the GROUP BY sort
-      ** will naturally deliver rows in the order required by the ORDER BY
-      ** clause, cancel the ephemeral table open coded earlier.
-      **
-      ** This is an optimization - the correct answer should result regardless.
-      ** Use the SQLITE_GroupByOrder flag with SQLITE_TESTCTRL_OPTIMIZER to
-      ** disable this optimization for testing purposes.  */
-      if( orderByGrp && OptimizationEnabled(db, SQLITE_GroupByOrder)
-       && (groupBySort || sqlite3WhereIsSorted(pWInfo))
-      ){
-        sSort.pOrderBy = 0;
-        sqlite3VdbeChangeToNoop(v, sSort.addrSortIndex);
-      }
-
-      /* Evaluate the current GROUP BY terms and store in b0, b1, b2...
-      ** (b0 is memory location iBMem+0, b1 is iBMem+1, and so forth)
-      ** Then compare the current GROUP BY terms against the GROUP BY terms
-      ** from the previous row currently stored in a0, a1, a2...
-      */
-      addrTopOfLoop = sqlite3VdbeCurrentAddr(v);
-      if( groupBySort ){
-        sqlite3VdbeAddOp3(v, OP_SorterData, pAggInfo->sortingIdx,
-                          sortOut, sortPTab);
-      }
-      for(j=0; j<pGroupBy->nExpr; j++){
-        int iOrderByCol = pGroupBy->a[j].u.x.iOrderByCol;
-        
-        if( groupBySort ){
-          sqlite3VdbeAddOp3(v, OP_Column, sortPTab, j, iBMem+j);
-        }else{
-          pAggInfo->directMode = 1;
-          sqlite3ExprCode(pParse, pGroupBy->a[j].pExpr, iBMem+j);
-        }
-
-        if( iOrderByCol ){
-          Expr *pX = p->pEList->a[iOrderByCol-1].pExpr;
-          Expr *pBase = sqlite3ExprSkipCollateAndLikely(pX);
-          while( ALWAYS(pBase!=0) && pBase->op==TK_IF_NULL_ROW ){
-            pX = pBase->pLeft;
-            pBase = sqlite3ExprSkipCollateAndLikely(pX);
-          }
-          if( ALWAYS(pBase!=0)
-           && pBase->op!=TK_AGG_COLUMN
-           && pBase->op!=TK_REGISTER
-          ){
-            sqlite3ExprToRegister(pX, iAMem+j);
-          }
-        }
-      }
-      sqlite3VdbeAddOp4(v, OP_Compare, iAMem, iBMem, pGroupBy->nExpr,
-                          (char*)sqlite3KeyInfoRef(pKeyInfo), P4_KEYINFO);
-      addr1 = sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp3(v, OP_Jump, addr1+1, 0, addr1+1); VdbeCoverage(v);
-
-      /* Generate code that runs whenever the GROUP BY changes.
-      ** Changes in the GROUP BY are detected by the previous code
-      ** block.  If there were no changes, this block is skipped.
-      **
-      ** This code copies current group by terms in b0,b1,b2,...
-      ** over to a0,a1,a2.  It then calls the output subroutine
-      ** and resets the aggregate accumulator registers in preparation
-      ** for the next GROUP BY batch.
-      */
-      sqlite3VdbeAddOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
-      VdbeComment((v, "output one row of %d", p->selId));
-      sqlite3ExprCodeMove(pParse, iBMem, iAMem, pGroupBy->nExpr);
-      sqlite3VdbeAddOp2(v, OP_IfPos, iAbortFlag, addrEnd); VdbeCoverage(v);
-      VdbeComment((v, "check abort flag"));
-      sqlite3VdbeAddOp2(v, OP_Gosub, regReset, addrReset);
-      VdbeComment((v, "reset accumulator %d", p->selId));
-
-      /* Update the aggregate accumulators based on the content of
-      ** the current row
-      */
-      sqlite3VdbeJumpHere(v, addr1);
-      updateAccumulator(pParse, iUseFlag, pAggInfo, eDist);
-      sqlite3VdbeAddOp2(v, OP_Integer, 1, iUseFlag);
-      VdbeComment((v, "indicate data in accumulator %d", p->selId));
-
-      /* End of the loop
-      */
-      if( groupBySort ){
-        sqlite3VdbeAddOp2(v, OP_SorterNext, pAggInfo->sortingIdx,addrTopOfLoop);
-        VdbeCoverage(v);
-      }else{
-        TREETRACE(0x2,pParse,p,("WhereEnd\n"));
-        sqlite3WhereEnd(pWInfo);
-        sqlite3VdbeChangeToNoop(v, addrSortingIdx);
-      }
-      sqlite3ExprListDelete(db, pDistinct);
-
-      /* Output the final row of result
-      */
-      sqlite3VdbeAddOp2(v, OP_Gosub, regOutputRow, addrOutputRow);
-      VdbeComment((v, "output final row of %d", p->selId));
-
-      /* Jump over the subroutines
-      */
-      sqlite3VdbeGoto(v, addrEnd);
-
-      /* Generate a subroutine that outputs a single row of the result
-      ** set.  This subroutine first looks at the iUseFlag.  If iUseFlag
-      ** is less than or equal to zero, the subroutine is a no-op.  If
-      ** the processing calls for the query to abort, this subroutine
-      ** increments the iAbortFlag memory location before returning in
-      ** order to signal the caller to abort.
-      */
-      addrSetAbort = sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp2(v, OP_Integer, 1, iAbortFlag);
-      VdbeComment((v, "set abort flag"));
-      sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
-      sqlite3VdbeResolveLabel(v, addrOutputRow);
-      addrOutputRow = sqlite3VdbeCurrentAddr(v);
-      sqlite3VdbeAddOp2(v, OP_IfPos, iUseFlag, addrOutputRow+2);
-      VdbeCoverage(v);
-      VdbeComment((v, "Groupby result generator entry point %d", p->selId));
-      sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
-      finalizeAggFunctions(pParse, pAggInfo);
-      sqlite3ExprIfFalse(pParse, pHaving, addrOutputRow+1, SQLITE_JUMPIFNULL);
-      selectInnerLoop(pParse, p, -1, &sSort,
-                      &sDistinct, pDest,
-                      addrOutputRow+1, addrSetAbort);
-      sqlite3VdbeAddOp1(v, OP_Return, regOutputRow);
-      VdbeComment((v, "end groupby result generator %d", p->selId));
-
-      /* Generate a subroutine that will reset the group-by accumulator
-      */
-      sqlite3VdbeResolveLabel(v, addrReset);
-      resetAccumulator(pParse, pAggInfo);
-      sqlite3VdbeAddOp2(v, OP_Integer, 0, iUseFlag);
-      VdbeComment((v, "indicate accumulator %d empty", p->selId));
-      sqlite3VdbeAddOp1(v, OP_Return, regReset);
-
-      if( distFlag!=0 && eDist!=WHERE_DISTINCT_NOOP ){
-        struct AggInfo_func *pF = &pAggInfo->aFunc[0];
-        fixDistinctOpenEph(pParse, eDist, pF->iDistinct, pF->iDistAddr);
-      }
-    } /* endif pGroupBy.  Begin aggregate queries without GROUP BY: */
-    else {
-      /* Aggregate functions without GROUP BY. tag-select-0820 */
-      Table *pTab;
-      if( (pTab = isSimpleCount(p, pAggInfo))!=0 ){
-        /* tag-select-0821
-        **
-        ** If isSimpleCount() returns a pointer to a Table structure, then
-        ** the SQL statement is of the form:
-        **
-        **   SELECT count(*) FROM <tbl>
-        **
-        ** where the Table structure returned represents table <tbl>.
-        **
-        ** This statement is so common that it is optimized specially. The
-        ** OP_Count instruction is executed either on the intkey table that
-        ** contains the data for table <tbl> or on one of its indexes. It
-        ** is better to execute the op on an index, as indexes are almost
-        ** always spread across less pages than their corresponding tables.
-        */
-        const int iDb = sqlite3SchemaToIndex(pParse->db, pTab->pSchema);
-        const int iCsr = pParse->nTab++;     /* Cursor to scan b-tree */
-        Index *pIdx;                         /* Iterator variable */
-        KeyInfo *pKeyInfo = 0;               /* Keyinfo for scanned index */
-        Index *pBest = 0;                    /* Best index found so far */
-        Pgno iRoot = pTab->tnum;             /* Root page of scanned b-tree */
-
-        sqlite3CodeVerifySchema(pParse, iDb);
-        sqlite3TableLock(pParse, iDb, pTab->tnum, 0, pTab->zName);
-
-        /* Search for the index that has the lowest scan cost.
-        **
-        ** (2011-04-15) Do not do a full scan of an unordered index.
-        **
-        ** (2013-10-03) Do not count the entries in a partial index.
-        **
-        ** In practice the KeyInfo structure will not be used. It is only
-        ** passed to keep OP_OpenRead happy.
-        */
-        if( !HasRowid(pTab) ) pBest = sqlite3PrimaryKeyIndex(pTab);
-        if( !p->pSrc->a[0].fg.notIndexed ){
-          for(pIdx=pTab->pIndex; pIdx; pIdx=pIdx->pNext){
-            if( pIdx->bUnordered==0
-             && pIdx->szIdxRow<pTab->szTabRow
-             && pIdx->pPartIdxWhere==0
-             && (!pBest || pIdx->szIdxRow<pBest->szIdxRow)
-            ){
-              pBest = pIdx;
-            }
-          }
-        }
-        if( pBest ){
-          iRoot = pBest->tnum;
-          pKeyInfo = sqlite3KeyInfoOfIndex(pParse, pBest);
-        }
-
-        /* Open a read-only cursor, execute the OP_Count, close the cursor. */
-        sqlite3VdbeAddOp4Int(v, OP_OpenRead, iCsr, (int)iRoot, iDb, 1);
-        if( pKeyInfo ){
-          sqlite3VdbeChangeP4(v, -1, (char *)pKeyInfo, P4_KEYINFO);
-        }
-        assignAggregateRegisters(pParse, pAggInfo);
-        sqlite3VdbeAddOp2(v, OP_Count, iCsr, AggInfoFuncReg(pAggInfo,0));
-        sqlite3VdbeAddOp1(v, OP_Close, iCsr);
-        explainSimpleCount(pParse, pTab, pBest);
-      }else{
-        /* The general case of an aggregate query without GROUP BY
-        ** tag-select-0822 */
-        int regAcc = 0;           /* "populate accumulators" flag */
-        ExprList *pDistinct = 0;
-        u16 distFlag = 0;
-        int eDist;
-
-        /* If there are accumulator registers but no min() or max() functions
-        ** without FILTER clauses, allocate register regAcc. Register regAcc
-        ** will contain 0 the first time the inner loop runs, and 1 thereafter.
-        ** The code generated by updateAccumulator() uses this to ensure
-        ** that the accumulator registers are (a) updated only once if
-        ** there are no min() or max functions or (b) always updated for the
-        ** first row visited by the aggregate, so that they are updated at
-        ** least once even if the FILTER clause means the min() or max()
-        ** function visits zero rows.  */
-        if( pAggInfo->nAccumulator ){
-          for(i=0; i<pAggInfo->nFunc; i++){
-            if( ExprHasProperty(pAggInfo->aFunc[i].pFExpr, EP_WinFunc) ){
-              continue;
-            }
-            if( pAggInfo->aFunc[i].pFunc->funcFlags&SQLITE_FUNC_NEEDCOLL ){
-              break;
-            }
-          }
-          if( i==pAggInfo->nFunc ){
-            regAcc = ++pParse->nMem;
-            sqlite3VdbeAddOp2(v, OP_Integer, 0, regAcc);
-          }
-        }else if( pAggInfo->nFunc==1 && pAggInfo->aFunc[0].iDistinct>=0 ){
-          assert( ExprUseXList(pAggInfo->aFunc[0].pFExpr) );
-          pDistinct = pAggInfo->aFunc[0].pFExpr->x.pList;
-          distFlag = pDistinct ? (WHERE_WANT_DISTINCT|WHERE_AGG_DISTINCT) : 0;
-        }
-        assignAggregateRegisters(pParse, pAggInfo);
-
-        /* This case runs if the aggregate has no GROUP BY clause.  The
-        ** processing is much simpler since there is only a single row
-        ** of output.
-        */
-        assert( p->pGroupBy==0 );
-        resetAccumulator(pParse, pAggInfo);
-
-        /* If this query is a candidate for the min/max optimization, then
-        ** minMaxFlag will have been previously set to either
-        ** WHERE_ORDERBY_MIN or WHERE_ORDERBY_MAX and pMinMaxOrderBy will
-        ** be an appropriate ORDER BY expression for the optimization.
-        */
-        assert( minMaxFlag==WHERE_ORDERBY_NORMAL || pMinMaxOrderBy!=0 );
-        assert( pMinMaxOrderBy==0 || pMinMaxOrderBy->nExpr==1 );
-
-        TREETRACE(0x2,pParse,p,("WhereBegin\n"));
-        pWInfo = sqlite3WhereBegin(pParse, pTabList, pWhere, pMinMaxOrderBy,
-                                   pDistinct, p, minMaxFlag|distFlag, 0);
-        if( pWInfo==0 ){
-          goto select_end;
-        }
-        TREETRACE(0x2,pParse,p,("WhereBegin returns\n"));
-        eDist = sqlite3WhereIsDistinct(pWInfo);
-        updateAccumulator(pParse, regAcc, pAggInfo, eDist);
-        if( eDist!=WHERE_DISTINCT_NOOP ){
-          struct AggInfo_func *pF = pAggInfo->aFunc;
-          if( pF ){
-            fixDistinctOpenEph(pParse, eDist, pF->iDistinct, pF->iDistAddr);
-          }
-        }
-
-        if( regAcc ) sqlite3VdbeAddOp2(v, OP_Integer, 1, regAcc);
-        if( minMaxFlag ){
-          sqlite3WhereMinMaxOptEarlyOut(v, pWInfo);
-        }
-        TREETRACE(0x2,pParse,p,("WhereEnd\n"));
-        sqlite3WhereEnd(pWInfo);
-        finalizeAggFunctions(pParse, pAggInfo);
-      }
-
-      sSort.pOrderBy = 0;
-      sqlite3ExprIfFalse(pParse, pHaving, addrEnd, SQLITE_JUMPIFNULL);
-      selectInnerLoop(pParse, p, -1, 0, 0,
-                      pDest, addrEnd, addrEnd);
-    }
-    sqlite3VdbeResolveLabel(v, addrEnd);
-
   } /* endif aggregate query */
 
   if( sDistinct.eTnctType==WHERE_DISTINCT_UNORDERED ){
@@ -8928,7 +9006,6 @@ int sqlite3Select(
 select_end:
   assert( db->mallocFailed==0 || db->mallocFailed==1 );
   assert( db->mallocFailed==0 || pParse->nErr!=0 );
-  sqlite3ExprListDelete(db, pMinMaxOrderBy);
 #ifdef SQLITE_DEBUG
   /* Internal self-checks.  tag-select-1000 */
   if( pAggInfo && !db->mallocFailed ){
